@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tiltris</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0a0a14;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  color: #dde;
+  user-select: none;
+}
+canvas { display: block; }
+#hud {
+  display: flex;
+  gap: 40px;
+  margin-bottom: 14px;
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  color: #99aabb;
+}
+#hud span { color: #e0e8f0; font-weight: 700; }
+#msg {
+  margin-top: 12px;
+  height: 22px;
+  font-size: 13px;
+  color: #7799aa;
+  letter-spacing: 0.05em;
+}
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div>SCORE <span id="score">0</span></div>
+  <div>BEST <span id="best">0</span></div>
+  <div>PIECES <span id="pieces">0</span></div>
+</div>
+<canvas id="c"></canvas>
+<div id="msg">← → move &nbsp;·&nbsp; ↑/Z rotate &nbsp;·&nbsp; ↓ soft drop &nbsp;·&nbsp; Space hard drop</div>
+
+<script>
+'use strict';
+
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+const COLS = 10;
+const ROWS = 16;
+const CELL = 32;
+const GRID_W = COLS * CELL;
+const GRID_H = ROWS * CELL;
+
+// Canvas is wider than the grid to give visual breathing room
+const C_W = GRID_W + 180;  // 500
+const C_H = GRID_H + 140;  // 652
+
+// Grid origin (top-left corner of the cell grid)
+const GX = 90;
+const GY = 10;
+
+// Platform sits just below the grid
+const BEAM_Y = GY + GRID_H;       // top of beam
+const BEAM_H = 12;
+const FULCRUM_X = GX + GRID_W / 2;
+const FULCRUM_Y = BEAM_Y + BEAM_H + 6;
+
+// Physics
+const STIFFNESS   = 28;           // higher = less tilt per unit torque
+const MAX_TILT    = Math.PI / 4;  // 45° absolute maximum
+const DANGER_TILT = Math.PI / 5;  // 36° — show red warning
+const TILT_LERP   = 0.10;         // how fast the visual tilt catches up
+
+// Opening grace: game-over is suppressed for the first N pieces
+const GRACE_PIECES = 4;
+
+// ─── PIECES ──────────────────────────────────────────────────────────────────
+const SHAPES = {
+  I: [[1,1,1,1]],
+  O: [[1,1],[1,1]],
+  T: [[0,1,0],[1,1,1]],
+  S: [[0,1,1],[1,1,0]],
+  Z: [[1,1,0],[0,1,1]],
+  J: [[1,0,0],[1,1,1]],
+  L: [[0,0,1],[1,1,1]],
+};
+
+const COLORS = {
+  I: { fill: '#29b6c8', light: '#6de0ef', dark: '#0e7a88' },
+  O: { fill: '#d4b820', light: '#f0d860', dark: '#8a7508' },
+  T: { fill: '#a040c8', light: '#d080f8', dark: '#601890' },
+  S: { fill: '#28b840', light: '#68e880', dark: '#0c6c20' },
+  Z: { fill: '#d83030', light: '#f87070', dark: '#8a0808' },
+  J: { fill: '#3060d8', light: '#70a0f8', dark: '#0c2888' },
+  L: { fill: '#d87028', light: '#f8a868', dark: '#884008' },
+};
+
+const TYPES = Object.keys(SHAPES);
+
+// ─── CANVAS SETUP ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+canvas.width  = C_W;
+canvas.height = C_H;
+
+// ─── GAME STATE ──────────────────────────────────────────────────────────────
+let state;   // filled by newGame()
+let hiScore = parseInt(localStorage.getItem('tiltris_hi') || '0');
+
+function emptyGrid() {
+  return Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+}
+
+function newGame() {
+  state = {
+    grid:        emptyGrid(),
+    current:     null,
+    bag:         [],
+    score:       0,
+    pieces:      0,
+    tiltAngle:   0,
+    targetTilt:  0,
+    phase:       'playing',   // 'playing' | 'over'
+    shakeX:      0,
+    shakeY:      0,
+    flashTimer:  0,
+    msgTimer:    0,
+    msgText:     '',
+    lockDelay:   0,           // frames until auto-lock (only used for soft-drop edge)
+  };
+  spawnPiece(state);
+  updateHUD();
+}
+
+// ─── BAG RANDOMIZER ──────────────────────────────────────────────────────────
+function nextFromBag(s) {
+  if (s.bag.length === 0) {
+    s.bag = [...TYPES].sort(() => Math.random() - 0.5);
+  }
+  return s.bag.pop();
+}
+
+// ─── PIECE CREATION ──────────────────────────────────────────────────────────
+function makePiece(type) {
+  const shape = SHAPES[type].map(r => r.slice());
+  return {
+    type,
+    shape,
+    col: Math.floor((COLS - shape[0].length) / 2),
+    row: -shape.length,       // starts just above the grid
+  };
+}
+
+function spawnPiece(s) {
+  const type = nextFromBag(s);
+  s.current = makePiece(type);
+  // If the piece can't fit even at spawn row, it's a top-out
+  if (collidesAt(s.grid, s.current.shape, s.current.col, 0)) {
+    s.phase = 'over';
+  }
+}
+
+// ─── COLLISION ───────────────────────────────────────────────────────────────
+function collidesAt(grid, shape, col, row) {
+  for (let r = 0; r < shape.length; r++) {
+    for (let c = 0; c < shape[r].length; c++) {
+      if (!shape[r][c]) continue;
+      const gr = row + r;
+      const gc = col + c;
+      if (gc < 0 || gc >= COLS) return true;
+      if (gr >= ROWS) return true;
+      if (gr >= 0 && grid[gr][gc]) return true;
+    }
+  }
+  return false;
+}
+
+// ─── ROTATION ────────────────────────────────────────────────────────────────
+function rotateCW(shape) {
+  const rows = shape.length, cols = shape[0].length;
+  const out = [];
+  for (let c = 0; c < cols; c++) {
+    out.push([]);
+    for (let r = rows - 1; r >= 0; r--) out[c].push(shape[r][c]);
+  }
+  return out;
+}
+
+function tryRotate(s) {
+  const rotated = rotateCW(s.current.shape);
+  const kicks   = [0, -1, 1, -2, 2];
+  for (const kick of kicks) {
+    if (!collidesAt(s.grid, rotated, s.current.col + kick, s.current.row)) {
+      s.current.shape = rotated;
+      s.current.col  += kick;
+      return;
+    }
+  }
+}
+
+// ─── PHYSICS: TORQUE & TILT ──────────────────────────────────────────────────
+function computeTorque(grid) {
+  const center = (COLS - 1) / 2;   // 4.5 for 10 cols
+  let torque = 0;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (grid[r][c]) torque += (c - center);
+    }
+  }
+  return torque;
+}
+
+// ─── LOCKING ─────────────────────────────────────────────────────────────────
+function lockPiece(s) {
+  const { shape, col, row, type } = s.current;
+  const color = COLORS[type];
+  for (let r = 0; r < shape.length; r++) {
+    for (let c = 0; c < shape[r].length; c++) {
+      if (!shape[r][c]) continue;
+      const gr = row + r;
+      if (gr < 0) { s.phase = 'over'; return; }
+      s.grid[gr][c + col] = { type, ...color };
+    }
+  }
+
+  s.pieces++;
+
+  // Clear full rows
+  const cleared = clearRows(s);
+  if (cleared > 0) {
+    const pts = [0, 100, 300, 500, 800][Math.min(cleared, 4)];
+    s.score += pts;
+    s.flashTimer = 25;
+    flash(s, cleared);
+  } else {
+    s.score += 1;
+  }
+
+  // Recompute target tilt from new grid
+  const torque    = computeTorque(s.grid);
+  s.targetTilt = torque / STIFFNESS;
+
+  // Check balance game-over — suppressed during opening grace
+  const angle = s.targetTilt;
+  if (Math.abs(angle) > MAX_TILT && s.pieces > GRACE_PIECES) {
+    s.phase = 'over';
+    return;
+  }
+
+  // Shake proportional to tilt change
+  const delta = Math.abs(s.targetTilt - s.tiltAngle);
+  s.shakeX = (Math.random() - 0.5) * delta * 18;
+  s.shakeY = (Math.random() - 0.5) * delta * 8;
+
+  spawnPiece(s);
+  updateHUD();
+}
+
+function clearRows(s) {
+  let cleared = 0;
+  for (let r = ROWS - 1; r >= 0; r--) {
+    if (s.grid[r].every(c => c !== null)) {
+      s.grid.splice(r, 1);
+      s.grid.unshift(Array(COLS).fill(null));
+      cleared++;
+      r++; // re-check same index
+    }
+  }
+  return cleared;
+}
+
+function flash(s, n) {
+  const labels = ['', 'SINGLE', 'DOUBLE', 'TRIPLE', 'TILTRIS!'];
+  s.msgText  = labels[Math.min(n, 4)];
+  s.msgTimer = 90;
+}
+
+// ─── HARD DROP ───────────────────────────────────────────────────────────────
+function hardDrop(s) {
+  let drop = 0;
+  while (!collidesAt(s.grid, s.current.shape, s.current.col, s.current.row + 1)) {
+    s.current.row++;
+    drop++;
+  }
+  s.score += drop;
+  lockPiece(s);
+}
+
+// ─── INPUT ───────────────────────────────────────────────────────────────────
+const keys = {};
+document.addEventListener('keydown', e => {
+  if (keys[e.code]) return;
+  keys[e.code] = true;
+
+  if (state.phase === 'over') {
+    if (e.code === 'Space' || e.code === 'Enter' || e.code === 'KeyR') newGame();
+    return;
+  }
+
+  const cur = state.current;
+  if (!cur) return;
+
+  switch (e.code) {
+    case 'ArrowLeft':
+      if (!collidesAt(state.grid, cur.shape, cur.col - 1, cur.row)) cur.col--;
+      break;
+    case 'ArrowRight':
+      if (!collidesAt(state.grid, cur.shape, cur.col + 1, cur.row)) cur.col++;
+      break;
+    case 'ArrowUp':
+    case 'KeyX':
+      tryRotate(state);
+      break;
+    case 'KeyZ':
+      // CCW = 3 CW rotations
+      tryRotate(state); tryRotate(state); tryRotate(state);
+      break;
+    case 'Space':
+    case 'Enter':
+      hardDrop(state);
+      break;
+  }
+  e.preventDefault();
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// ─── GAME LOOP ───────────────────────────────────────────────────────────────
+const DROP_INTERVAL = 48;  // frames between auto-drops
+let frame = 0;
+let dropAccum = 0;
+
+function loop() {
+  requestAnimationFrame(loop);
+  frame++;
+
+  if (state.phase === 'playing') {
+    // Auto-drop
+    const softSpeed = keys['ArrowDown'] ? 6 : 1;
+    dropAccum += softSpeed;
+    while (dropAccum >= DROP_INTERVAL) {
+      dropAccum -= DROP_INTERVAL;
+      step(state);
+    }
+
+    // Animate tilt toward target
+    const diff = state.targetTilt - state.tiltAngle;
+    state.tiltAngle += diff * TILT_LERP;
+
+    // Shake decay
+    state.shakeX *= 0.82;
+    state.shakeY *= 0.82;
+
+    // Timers
+    if (state.flashTimer > 0) state.flashTimer--;
+    if (state.msgTimer   > 0) state.msgTimer--;
+  }
+
+  render();
+}
+
+function step(s) {
+  const cur = s.current;
+  if (!cur) return;
+  if (!collidesAt(s.grid, cur.shape, cur.col, cur.row + 1)) {
+    cur.row++;
+  } else {
+    lockPiece(s);
+  }
+}
+
+// ─── HUD ─────────────────────────────────────────────────────────────────────
+function updateHUD() {
+  document.getElementById('score').textContent  = state.score;
+  document.getElementById('pieces').textContent = state.pieces;
+  if (state.score > hiScore) {
+    hiScore = state.score;
+    localStorage.setItem('tiltris_hi', hiScore);
+  }
+  document.getElementById('best').textContent = hiScore;
+}
+
+// ─── DRAW HELPERS ────────────────────────────────────────────────────────────
+function drawCell(x, y, size, fill, light, dark) {
+  ctx.fillStyle = fill;
+  ctx.fillRect(x, y, size, size);
+  // highlight
+  ctx.fillStyle = light;
+  ctx.fillRect(x, y, size, 3);
+  ctx.fillRect(x, y, 3, size);
+  // shadow
+  ctx.fillStyle = dark;
+  ctx.fillRect(x, y + size - 3, size, 3);
+  ctx.fillRect(x + size - 3, y, 3, size);
+  // inner
+  ctx.fillStyle = fill;
+  ctx.fillRect(x + 3, y + 3, size - 6, size - 6);
+}
+
+function landingRow(grid, shape, col, row) {
+  let r = row;
+  while (!collidesAt(grid, shape, col, r + 1)) r++;
+  return r;
+}
+
+// ─── RENDER ──────────────────────────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0, 0, C_W, C_H);
+
+  // Background
+  ctx.fillStyle = '#0a0a14';
+  ctx.fillRect(0, 0, C_W, C_H);
+
+  if (state.phase === 'over') {
+    renderGameOver();
+    return;
+  }
+
+  const sx = Math.round(state.shakeX);
+  const sy = Math.round(state.shakeY);
+
+  // ── Tilt pivot is at the fulcrum; rotate everything around it ──
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.translate(FULCRUM_X, FULCRUM_Y);
+  ctx.rotate(state.tiltAngle);
+  ctx.translate(-FULCRUM_X, -FULCRUM_Y);
+
+  // Grid background
+  ctx.fillStyle = '#111220';
+  ctx.fillRect(GX, GY, GRID_W, GRID_H);
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+  ctx.lineWidth = 1;
+  for (let r = 1; r < ROWS; r++) {
+    ctx.beginPath();
+    ctx.moveTo(GX, GY + r * CELL);
+    ctx.lineTo(GX + GRID_W, GY + r * CELL);
+    ctx.stroke();
+  }
+  for (let c = 1; c < COLS; c++) {
+    ctx.beginPath();
+    ctx.moveTo(GX + c * CELL, GY);
+    ctx.lineTo(GX + c * CELL, GY + GRID_H);
+    ctx.stroke();
+  }
+
+  // Placed cells
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const cell = state.grid[r][c];
+      if (!cell) continue;
+      drawCell(GX + c * CELL, GY + r * CELL, CELL, cell.fill, cell.light, cell.dark);
+    }
+  }
+
+  // Ghost piece
+  if (state.current) {
+    const cur = state.current;
+    const gr  = landingRow(state.grid, cur.shape, cur.col, cur.row);
+    const col = COLORS[cur.type];
+    ctx.globalAlpha = 0.18;
+    for (let r = 0; r < cur.shape.length; r++) {
+      for (let c = 0; c < cur.shape[r].length; c++) {
+        if (!cur.shape[r][c]) continue;
+        drawCell(GX + (cur.col + c) * CELL, GY + (gr + r) * CELL, CELL, col.fill, col.light, col.dark);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Active piece
+    for (let r = 0; r < cur.shape.length; r++) {
+      for (let c = 0; c < cur.shape[r].length; c++) {
+        if (!cur.shape[r][c]) continue;
+        const px = GX + (cur.col + c) * CELL;
+        const py = GY + (cur.row + r) * CELL;
+        if (py + CELL < GY) continue; // fully above grid, don't draw
+        drawCell(px, Math.max(py, GY - CELL + 1), CELL, col.fill, col.light, col.dark);
+      }
+    }
+  }
+
+  // Platform beam
+  const tiltPct  = Math.abs(state.tiltAngle) / MAX_TILT;
+  const beamColor = tiltPct > 0.7
+    ? `rgb(220, ${Math.floor(220 * (1 - tiltPct) * 3)}, 60)`
+    : '#3a5a7a';
+  ctx.fillStyle = beamColor;
+  ctx.fillRect(GX - 6, BEAM_Y, GRID_W + 12, BEAM_H);
+
+  // Fulcrum triangle (drawn in un-rotated space but still inside the save block)
+  ctx.restore();
+
+  // Fulcrum (always upright under the beam)
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.fillStyle = '#2a4060';
+  ctx.beginPath();
+  ctx.moveTo(FULCRUM_X - 18, FULCRUM_Y + 28);
+  ctx.lineTo(FULCRUM_X + 18, FULCRUM_Y + 28);
+  ctx.lineTo(FULCRUM_X, FULCRUM_Y - 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // ── Danger glow when near limit ──────────────────────────────────────────
+  if (tiltPct > 0.6) {
+    const alpha = (tiltPct - 0.6) * 2.0;
+    ctx.save();
+    ctx.globalAlpha = Math.min(alpha * 0.25, 0.25);
+    ctx.fillStyle = '#ff3020';
+    ctx.fillRect(0, 0, C_W, C_H);
+    ctx.restore();
+  }
+
+  // ── Opening grace indicator ───────────────────────────────────────────────
+  if (state.pieces < GRACE_PIECES) {
+    const remaining = GRACE_PIECES - state.pieces;
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = '#4090c0';
+    ctx.font = 'bold 11px "Segoe UI", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(`grace: ${remaining} piece${remaining !== 1 ? 's' : ''}`, 10, C_H - 12);
+    ctx.restore();
+  }
+
+  // ── Line-clear message ────────────────────────────────────────────────────
+  if (state.msgTimer > 0 && state.msgText) {
+    const alpha = Math.min(1, state.msgTimer / 20);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#f0e060';
+    ctx.font = 'bold 22px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.msgText, C_W / 2, GY + GRID_H / 2 - 10);
+    ctx.restore();
+  }
+
+  // ── Next piece preview ────────────────────────────────────────────────────
+  renderNextPiece();
+
+  // ── Tilt bar ─────────────────────────────────────────────────────────────
+  renderTiltBar();
+}
+
+function renderNextPiece() {
+  if (!state.bag || state.bag.length === 0) return;
+  const nextType = state.bag[state.bag.length - 1];
+  if (!nextType) return;
+
+  const bx = GX + GRID_W + 16;
+  const by = GY + 10;
+
+  ctx.fillStyle = '#99aabb';
+  ctx.font = '11px "Segoe UI", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('NEXT', bx, by);
+
+  const shape = SHAPES[nextType];
+  const col   = COLORS[nextType];
+  const pc = 20;
+  for (let r = 0; r < shape.length; r++) {
+    for (let c = 0; c < shape[r].length; c++) {
+      if (shape[r][c]) {
+        drawCell(bx + c * pc, by + 10 + r * pc, pc, col.fill, col.light, col.dark);
+      }
+    }
+  }
+}
+
+function renderTiltBar() {
+  const bx = 14;
+  const by = GY + 20;
+  const bh = GRID_H - 40;
+  const bw = 14;
+
+  // Background
+  ctx.fillStyle = '#1a2030';
+  ctx.fillRect(bx, by, bw, bh);
+
+  // Fill
+  const tiltFrac = Math.max(-1, Math.min(1, state.tiltAngle / MAX_TILT));
+  const midY     = by + bh / 2;
+  const fillH    = Math.abs(tiltFrac) * (bh / 2);
+  const fillY    = tiltFrac > 0 ? midY : midY - fillH;
+
+  const tiltPct = Math.abs(tiltFrac);
+  let barColor;
+  if (tiltPct < 0.5) {
+    barColor = '#3a8aaa';
+  } else if (tiltPct < 0.8) {
+    barColor = '#d0a020';
+  } else {
+    barColor = '#d83020';
+  }
+  ctx.fillStyle = barColor;
+  ctx.fillRect(bx, fillY, bw, Math.max(2, fillH));
+
+  // Center line
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(bx - 2, midY);
+  ctx.lineTo(bx + bw + 2, midY);
+  ctx.stroke();
+
+  // Danger marks
+  const dangerFrac = DANGER_TILT / MAX_TILT;
+  ctx.strokeStyle = 'rgba(220, 60, 30, 0.4)';
+  const topMark = by + bh / 2 - dangerFrac * bh / 2;
+  const botMark = by + bh / 2 + dangerFrac * bh / 2;
+  [topMark, botMark].forEach(my => {
+    ctx.beginPath();
+    ctx.moveTo(bx - 2, my);
+    ctx.lineTo(bx + bw + 2, my);
+    ctx.stroke();
+  });
+}
+
+function renderGameOver() {
+  // Dim overlay
+  ctx.fillStyle = 'rgba(4, 4, 14, 0.82)';
+  ctx.fillRect(0, 0, C_W, C_H);
+
+  ctx.textAlign = 'center';
+
+  ctx.fillStyle = '#e04040';
+  ctx.font = 'bold 42px "Segoe UI", sans-serif';
+  ctx.fillText('TIPPED OVER', C_W / 2, C_H / 2 - 48);
+
+  ctx.fillStyle = '#dde';
+  ctx.font = '20px "Segoe UI", sans-serif';
+  ctx.fillText(`Score: ${state.score}`, C_W / 2, C_H / 2 + 2);
+
+  if (state.score >= hiScore && state.score > 0) {
+    ctx.fillStyle = '#f0d040';
+    ctx.font = 'bold 15px "Segoe UI", sans-serif';
+    ctx.fillText('NEW BEST!', C_W / 2, C_H / 2 + 28);
+  }
+
+  ctx.fillStyle = '#7799aa';
+  ctx.font = '14px "Segoe UI", sans-serif';
+  ctx.fillText('Space · Enter · R  to play again', C_W / 2, C_H / 2 + 60);
+}
+
+// ─── BOOT ─────────────────────────────────────────────────────────────────────
+newGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
